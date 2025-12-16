@@ -1,0 +1,18 @@
+# Python cache
+__pycache__/
+*.pyc
+**/__pycache__/
+
+# Runtime / temp
+client/client_state/
+client/clientphotos_tmp/
+client/selected_login_image.png
+client/selected_register_image.png
+
+# Server data (runtime)
+inbox.json
+users.json
+
+# OS
+.DS_Store
+Thumbs.db

@@ -1,0 +1,13 @@
+# config.py
+
+SERVER_IP = "127.0.0.1"
+SERVER_PORT = 5000
+
+SOCKET_TIMEOUT = 10
+BUFFER_SIZE = 4096
+
+DES_KEY_SIZE = 8
+
+STEGO_TEMP_OUTPUT = "stego_temp.png"
+
+DEBUG = True
