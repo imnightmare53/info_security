@@ -16,3 +16,6 @@ FIELD_IMAGE_B64 = "image_b64"
 FIELD_FROM = "from"
 FIELD_TO = "to"
 FIELD_PAYLOAD_B64 = "payload_b64"
+FIELD_REQ_ID = "req_id"
+FIELD_TYPE = "type"          # opsiyonel (push mesajlar için)
+TYPE_PUSH_MESSAGE = "PUSH_MESSAGE"

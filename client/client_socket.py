@@ -12,19 +12,22 @@ class ClientSocket:
 
     def _make_socket(self):
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        # timeout: receive_json() tarafinda bloklamayi kontrol eder
         self.sock.settimeout(getattr(config, "SOCKET_TIMEOUT", 15))
+        # daha responsive olabilir (opsiyonel)
+        try:
+            self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except Exception:
+            pass
 
     def connect(self):
-        # connect birden fazla kez çağrılabilir
         if self.sock is None:
             self._make_socket()
-
         try:
             self.sock.connect((config.SERVER_IP, config.SERVER_PORT))
             if getattr(config, "DEBUG", False):
                 print("[CLIENT] Sunucuya baglanildi.")
         except Exception:
-            # connect başarısızsa socket'i kapatıp yeniden oluştur
             try:
                 self.sock.close()
             except Exception:
@@ -32,13 +35,16 @@ class ClientSocket:
             self.sock = None
             raise
 
-    def reconnect(self):
+    def close(self):
         try:
             if self.sock:
                 self.sock.close()
         except Exception:
             pass
         self.sock = None
+
+    def reconnect(self):
+        self.close()
         self._make_socket()
         self.connect()
 
@@ -47,88 +53,90 @@ class ClientSocket:
             self._make_socket()
             self.connect()
 
+    # ---------- Framed JSON ----------
     def send_json(self, data: dict):
+        """
+        4-byte length prefix + utf-8 JSON payload
+        NOTE: thread-safety send_lock ile GUI tarafinda saglanmali.
+        """
         self._ensure_connected()
         encoded = json.dumps(data, ensure_ascii=False).encode("utf-8")
         length = len(encoded).to_bytes(4, "big")
+
         try:
             self.sock.sendall(length + encoded)
+            return
         except Exception:
-            # bağlantı koptuysa
-            raise
+            # 1 kere reconnect dene
+            self.reconnect()
+            self.sock.sendall(length + encoded)
 
     def receive_json(self):
+        """
+        Socket'ten 1 adet framed JSON okur.
+        - Timeout'ta beklemeye devam eder (partial data kaybolmaz)
+        - Baglanti koparsa ConnectionError fırlatır
+        - JSON bozuksa ValueError fırlatır
+        """
         self._ensure_connected()
-        length_data = self._recv_exact(4)
-        if not length_data:
-            return None
-        length = int.from_bytes(length_data, "big")
-        payload = self._recv_exact(length)
-        if not payload:
-            return None
-        return json.loads(payload.decode("utf-8"))
 
-    def _recv_exact(self, n: int):
+        length_data = self._recv_exact(4)
+        length = int.from_bytes(length_data, "big")
+        if length <= 0 or length > 50_000_000:
+            # 50MB üstü saçma -> protokol bozulmuş olabilir
+            raise ValueError("Invalid frame length: %d" % length)
+
+        payload = self._recv_exact(length)
+
+        try:
+            return json.loads(payload.decode("utf-8"))
+        except Exception as e:
+            raise ValueError("JSON decode error: %s" % e)
+
+    def _recv_exact(self, n: int) -> bytes:
+        """
+        Tam n byte okuyana kadar döner.
+        Timeout olursa None dönmez; okumaya devam eder.
+        Bağlantı koparsa ConnectionError atar.
+        """
         data = b""
+        buf_size = int(getattr(config, "BUFFER_SIZE", 4096) or 4096)
+
         while len(data) < n:
             try:
-                chunk = self.sock.recv(min(config.BUFFER_SIZE, n - len(data)))
+                chunk = self.sock.recv(min(buf_size, n - len(data)))
             except socket.timeout:
-                return None
-            except Exception:
-                return None
+                # IMPORTANT: timeout olunca protokol bozma, beklemeye devam et
+                continue
+            except Exception as e:
+                raise ConnectionError("recv failed: %s" % e)
 
             if not chunk:
-                return None
+                raise ConnectionError("connection closed by peer")
+
             data += chunk
+
         return data
 
+    # ---------- Helpers ----------
     def _b64(self, b: bytes) -> str:
         return base64.b64encode(b).decode("utf-8")
 
-    # ---------------- REGISTER ----------------
+    # Bunlar opsiyonel; gui.py yeni mimaride direkt send_json kullanabiliyor.
     def send_register(self, username: str, image_bytes: bytes):
-        self.send_json({
-            "action": "REGISTER",
-            "username": username,
-            "image_b64": self._b64(image_bytes)
-        })
+        self.send_json({"action": "REGISTER", "username": username, "image_b64": self._b64(image_bytes)})
 
-    # ---------------- LOGIN ----------------
     def send_login(self, username: str, image_bytes: bytes):
-        self.send_json({
-            "action": "LOGIN",
-            "username": username,
-            "image_b64": self._b64(image_bytes)
-        })
+        self.send_json({"action": "LOGIN", "username": username, "image_b64": self._b64(image_bytes)})
 
-    # ---------------- LIST USERS ----------------
     def send_list_users(self, username: str):
-        self.send_json({
-            "action": "LIST_USERS",
-            "username": username
-        })
+        self.send_json({"action": "LIST_USERS", "username": username})
 
-    # ---------------- LOGOUT ----------------
     def send_logout(self, username: str):
-        self.send_json({
-            "action": "LOGOUT",
-            "username": username
-        })
+        self.send_json({"action": "LOGOUT", "username": username})
 
-    # ---------------- SEND MESSAGE ----------------
     def send_message(self, from_user: str, to_user: str, payload_b64: str):
-        # payload_b64 zaten base64(IV+CT)
-        self.send_json({
-            "action": "SEND_MESSAGE",
-            "from": from_user,
-            "to": to_user,
-            "payload_b64": payload_b64
-        })
+        self.send_json({"action": "SEND_MESSAGE", "from": from_user, "to": to_user, "payload_b64": payload_b64})
 
-    # ---------------- FETCH MESSAGES ----------------
-    def fetch_messages(self, username: str):
-        self.send_json({
-            "action": "FETCH_MESSAGES",
-            "username": username
-        })
+    def fetch_messages(self, username: str, since_id: int = 0, limit: int = 200):
+        self.send_json({"action": "FETCH_MESSAGES", "username": username, "since_id": int(since_id or 0), "limit": int(limit or 200)})
